@@ -12,7 +12,7 @@
             "runEntry": "main",
             "imagesAndSymbols": [
                 {
-                    "imageFileName": "${workspaceFolder}/build/Debug/SDolve_Temperature_NTC.elf"
+                    "imageFileName": "${workspaceFolder}/build/Debug/SDolve_Engine_Coolant_Temperature.elf"
                 }
             ],
             "verbose": false

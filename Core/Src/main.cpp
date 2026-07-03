@@ -2,10 +2,10 @@
 /**
   ******************************************************************************
   * @file           : main.cpp
-  * @brief          : NTC Temperature Sensor to NMEA 2000 Gateway
+  * @brief          : SDolve Engine Coolant Temperature Sensor to NMEA 2000 Gateway
   *
   * Hardware:
-  *   ADS1118 AIN0 <- NTC voltage divider (R34 10k + NTC 10k @ 3.3V)
+  *   ADS1118 AIN0 <- divider (R34 10k + KUS KE00106 water sender, M18x1.5, to GND)
   *   CS_ADC       -> PB0
   *   SPI1 SCK/MISO/MOSI -> PA5/PA6/PA7
   *   CAN          -> PA11 (RX), PA12 (TX)
@@ -47,8 +47,8 @@ extern "C" {
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define TEMP_UPDATE_PERIOD   2500   // ms – PGN 130316 temperature update period
-#define TEMP_OFFSET           500   // ms – offset avoids send failures during address claim
+#define TEMP_UPDATE_PERIOD    500   // ms – PGN 127489 standard update period
+#define TEMP_OFFSET           100   // ms – offset avoids send failures during address claim
 #define TEMP_POLL_PERIOD      500   // ms – how often to read the ADC
 #define LED2_FLASH_MS          50   // ms – brief TX indicator flash
 
@@ -56,7 +56,7 @@ extern "C" {
 // Power saving: disable the two debug LEDs (status + TX-flash). When set,
 // LED helpers become no-ops and both pins are forced LOW once at startup,
 // removing the steady ~5 mA drawn by LED1 (always on once N2K opens) and
-// the periodic LED2 spike on every PGN 130316 transmission. Set to 0 to
+// the periodic LED2 spike on every PGN 127489 transmission. Set to 0 to
 // re-enable the LEDs for diagnostics.
 #define POWER_SAVE_DISABLE_LEDS 1
 
@@ -106,9 +106,6 @@ static uint32_t temp_error_count = 0;
 // LED state
 static bool     n2k_is_open   = false;
 static uint32_t led2_off_tick = 0;
-
-// Rolling SID (0-252, wraps; ties PGN samples from the same cycle together)
-static unsigned char tempSID = 0;
 
 // Independent watchdog – ~2 s timeout (LSI 40 kHz / 64 / 1250 ≈ 2.0 s)
 static IWDG_HandleTypeDef hiwdg;
@@ -183,7 +180,13 @@ static int ADS1118_Setup(void)
 
   if (ads1118_init(&gs_handle) != 0)                                             { return 1; }
   if (ads1118_set_channel(&gs_handle, ADS1118_CHANNEL_AIN0_GND) != 0)           { return 1; }
-  if (ads1118_set_range(&gs_handle, ADS1118_RANGE_4P096V) != 0)                 { return 1; }
+  // The KUS sender's resistance (17-360 ohm) is tiny next to the 10k series
+  // resistor, so the AIN0 signal only spans a few tens of millivolts. The
+  // +-0.512V PGA range puts that swing across far more ADC codes than the
+  // board's original +-4.096V setting (sized for a high-resistance 10k NTC),
+  // while still leaving headroom up to ~1.8k ohm (cold engine, well below
+  // the sender's rated floor) before clipping.
+  if (ads1118_set_range(&gs_handle, ADS1118_RANGE_0P512V) != 0)                 { return 1; }
   if (ads1118_set_rate(&gs_handle, ADS1118_RATE_8SPS) != 0)                     { return 1; }
   if (ads1118_set_mode(&gs_handle, ADS1118_MODE_ADC) != 0)                      { return 1; }
   if (ads1118_set_dout_pull_up(&gs_handle, ADS1118_BOOL_FALSE) != 0)            { return 1; }
@@ -251,7 +254,7 @@ static void PollTemperatureSensor(void)
 #endif
 }
 
-// ====== Send temperature PGN 130316 ======
+// ====== Send engine coolant temperature PGN 127489 ======
 static void NMEA2000_SendTemperature(tNMEA2000_STM32 *N2k)
 {
   if (!TempScheduler.IsTime()) { return; }
@@ -260,21 +263,35 @@ static void NMEA2000_SendTemperature(tNMEA2000_STM32 *N2k)
   if (!temp_data_valid) { return; }
 
   tN2kMsg N2kMsg;
-  // PGN 130316 – Temperature Extended Range
-  // ActualTemperature must be in Kelvin; SetTemperature = N2kDoubleNA (not set)
-  SetN2kTemperatureExt(N2kMsg,
-                       tempSID,
-                       0,                                  // TempInstance = 0 (single sensor)
-                       N2kts_RefridgerationTemperature,    // Source = Refrigeration
-                       CToKelvin((double)temp_celsius),    // Actual temperature in K
-                       N2kDoubleNA);                       // Set temperature – not used
+  // PGN 127489 – Engine Parameters Dynamic
+  // Only coolant temperature is known on this node; all other fields are
+  // left as N2kDoubleNA/N2kInt8NA so plotters show them as not-available
+  // rather than zero. EngineInstance = 0 (single-engine install).
+  tN2kEngineDiscreteStatus1 Status1(0);
+  Status1.Bits.OverTemperature = (temp_celsius >= NTC_ALARM_TEMP_C);
+
+  // Trailing Status1/Status2 args are passed explicitly (instead of relying
+  // on their defaults) to disambiguate between the library's two
+  // same-prefix SetN2kEngineDynamicParam() overloads (struct-status vs.
+  // individual bool flags).
+  SetN2kEngineDynamicParam(N2kMsg,
+                           0,                                // EngineInstance
+                           N2kDoubleNA,                       // EngineOilPress
+                           N2kDoubleNA,                       // EngineOilTemp
+                           CToKelvin((double)temp_celsius),   // EngineCoolantTemp
+                           N2kDoubleNA,                       // AlternatorVoltage
+                           N2kDoubleNA,                       // FuelRate
+                           N2kDoubleNA,                       // EngineHours
+                           N2kDoubleNA,                       // EngineCoolantPress
+                           N2kDoubleNA,                       // EngineFuelPress
+                           N2kInt8NA,                         // EngineLoad
+                           N2kInt8NA,                         // EngineTorque
+                           Status1,                           // Status1
+                           tN2kEngineDiscreteStatus2(0));      // Status2
 
   if (N2k->SendMsg(N2kMsg)) {
     LED2_Flash();
   }
-
-  // Advance SID (0-252 per NMEA 2000 spec; 253-255 are reserved)
-  if (++tempSID > 252u) { tempSID = 0u; }
 }
 /* USER CODE END 0 */
 
@@ -320,7 +337,7 @@ int main(void)
 #endif
   HAL_Delay(200);
 
-  HAL_UART_Transmit(&huart1, (uint8_t *)"=== SDolve Temperature to N2K ===\r\n", 36, 100);
+  HAL_UART_Transmit(&huart1, (uint8_t *)"=== SDolve Engine Coolant Temperature to N2K ===\r\n", 50, 100);
 
   if (ADS1118_Setup() != 0) {
     HAL_UART_Transmit(&huart1, (uint8_t *)"ADS1118 init FAILED\r\n", 21, 100);
@@ -494,19 +511,19 @@ static void NMEA2000_Init(tNMEA2000_STM32 *N2k)
 
   N2k->SetProductInformation(serial_code,
                              101,                          // Product code
-                             "SDolve Temperature",         // Model ID
+                             "SDolve Engine Coolant Temperature", // Model ID
                              "1.0.0.0 (2026-04-23)",      // Software version
                              "1.0.0.0 (2026-04-23)",      // Model version
                              1);                           // Load equivalency: 1 × 50 mA
 
   N2k->SetDeviceInformation(unique_number,
-                            160,   // Device function = Temperature
-                            85,    // Device class    = External Environment
+                            140,   // Device function = Engine
+                            50,    // Device class    = Propulsion
                             2046); // Manufacturer code
 
   // PGN 126998 Configuration Information
   N2k->SetConfigurationInformation("SDolve Marine",
-                                   "SDolve Temperature – NTC refrigeration sensor",
+                                   "SDolve Engine Coolant Temperature sensor",
                                    "SPI ADS1118 to NMEA 2000 bridge");
 
   // Restore negotiated source address from flash; derive a stable preferred
@@ -520,7 +537,7 @@ static void NMEA2000_Init(tNMEA2000_STM32 *N2k)
   N2k->EnableForward(false);
 
   // Declare transmitted PGNs
-  static const unsigned long TransmitMessages[] PROGMEM = {130316L, 0};
+  static const unsigned long TransmitMessages[] PROGMEM = {127489L, 0};
   N2k->ExtendTransmitMessages(TransmitMessages);
 
   // Capture pointer for OnN2kOpen identity burst
