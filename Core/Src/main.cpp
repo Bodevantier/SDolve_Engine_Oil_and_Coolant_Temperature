@@ -55,6 +55,31 @@ extern "C" {
 #define TEMP_POLL_PERIOD      500   // ms – how often to read the ADC (one channel per poll)
 #define LED2_FLASH_MS          50   // ms – brief TX indicator flash
 
+// Noise filtering: the sender signals are only 5-30 mV over their whole
+// range, so millivolt ground bounce while the engine runs can corrupt a
+// single conversion (observed as 85 C -> 120-130 C single-sample spikes).
+// Each poll therefore takes a burst of conversions and uses their median,
+// which rejects up to 2 outliers outright. Burst timing: 5 x 18 ms at
+// 64 SPS ≈ 90 ms of blocking per poll — shorter than the previous single
+// 8 SPS read (138 ms in the driver), so N2k.ParseMessages() latency
+// improves and the ~2 s IWDG has ample margin.
+#define SENSOR_MEDIAN_SAMPLES   5
+#define SENSOR_MEDIAN_MIN_OK    3   // require a majority of good conversions
+
+// Slew-rate limit for the temperature channels: coolant/oil temperature
+// cannot physically move faster than ~2 C/s. Per-update changes beyond
+// that are clamped, but each clamped update still steps toward the target,
+// so a persistent real change converges at 2 C/s instead of being blocked.
+// Oil pressure is deliberately NOT slew-limited (it genuinely steps with
+// throttle); it relies on the median alone.
+#define TEMP_SLEW_C_PER_S       2.0f
+
+// OverTemperature is only raised after the filtered coolant value has been
+// at/above NTC_ALARM_TEMP_C for this many consecutive coolant polls
+// (coolant refreshes every SENS_COUNT * TEMP_POLL_PERIOD = 1.5 s), so a
+// residual spike can never flip the N2K alarm bit on its own.
+#define OVERTEMP_QUALIFY_POLLS  3
+
 // Optional: raise the PGN 127489 LowOilPressure status bit when oil pressure
 // drops below the threshold. Disabled by default because a stopped engine
 // legitimately reads 0 bar, which would keep the alarm asserted at rest —
@@ -109,7 +134,7 @@ extern "C" {
 static ads1118_handle_t gs_handle;
 
 // Engine sensor channels. One channel is read per poll tick (round-robin)
-// so the blocking single-shot conversion (~125 ms @ 8 SPS) never stalls
+// so the blocking median burst (~5 x 18 ms @ 64 SPS ≈ 90 ms) never stalls
 // N2k.ParseMessages() longer than the original single-channel design did.
 // Each channel therefore refreshes every SENS_COUNT * TEMP_POLL_PERIOD ms.
 typedef enum {
@@ -131,6 +156,10 @@ static bool     sens_valid[SENS_COUNT] = { false, false, false };
 static uint8_t  sens_error_count[SENS_COUNT] = { 0, 0, 0 };
 static uint8_t  sens_next       = 0;
 static uint32_t last_temp_poll  = 0;
+
+// Consecutive coolant polls at/above NTC_ALARM_TEMP_C (see
+// OVERTEMP_QUALIFY_POLLS); reset on any cooler reading or sensor fault.
+static uint8_t  overtemp_polls  = 0;
 
 // LED state
 static bool     n2k_is_open   = false;
@@ -217,13 +246,47 @@ static int ADS1118_Setup(void)
   // while still leaving headroom up to ~1.8k ohm (cold engine, well below
   // the sender's rated floor) before clipping.
   if (ads1118_set_range(&gs_handle, ADS1118_RANGE_0P512V) != 0)                 { return 1; }
-  if (ads1118_set_rate(&gs_handle, ADS1118_RATE_8SPS) != 0)                     { return 1; }
+  // 64 SPS instead of the original 8 SPS: the long 8 SPS integration did not
+  // stop the millivolt ground-bounce spikes anyway, and the median-of-5
+  // burst needs short conversions (18 ms each) to fit the poll budget. The
+  // higher per-sample noise floor at 64 SPS (~tens of µV) is well below the
+  // ~0.5 mV/°C sender sensitivity and is further reduced by the median.
+  if (ads1118_set_rate(&gs_handle, ADS1118_RATE_64SPS) != 0)                    { return 1; }
   if (ads1118_set_mode(&gs_handle, ADS1118_MODE_ADC) != 0)                      { return 1; }
   if (ads1118_set_dout_pull_up(&gs_handle, ADS1118_BOOL_FALSE) != 0)            { return 1; }
   // Don't kick off continuous conversions; ads1118_single_read() triggers
   // one conversion at a time (on whichever channel the poll selected) and
   // the chip auto-powers-down between.
   return 0;
+}
+
+// ====== Median-of-N burst read (single-sample spike rejection) ======
+static uint8_t ReadChannelMedian(ads1118_channel_t channel, float *voltage)
+{
+  float   v[SENSOR_MEDIAN_SAMPLES];
+  uint8_t n = 0;
+
+  if (ads1118_set_channel(&gs_handle, channel) != 0) { return 0; }
+
+  for (uint8_t i = 0; i < SENSOR_MEDIAN_SAMPLES; i++) {
+    int16_t raw = 0;
+    float   vi  = 0.0f;
+    if (ads1118_single_read(&gs_handle, &raw, &vi) == 0) {
+      v[n++] = vi;
+    }
+  }
+  if (n < SENSOR_MEDIAN_MIN_OK) { return 0; }
+
+  // Insertion sort – n is at most SENSOR_MEDIAN_SAMPLES (5)
+  for (uint8_t i = 1; i < n; i++) {
+    float   key = v[i];
+    uint8_t j   = i;
+    while (j > 0u && v[j - 1u] > key) { v[j] = v[j - 1u]; j--; }
+    v[j] = key;
+  }
+
+  *voltage = v[n / 2u];
+  return 1;
 }
 
 // ====== Poll engine sensors, one channel per tick (round-robin) ======
@@ -243,14 +306,13 @@ static void PollEngineSensors(void)
   HAL_Delay(1);
 #endif
 
-  int16_t raw     = 0;
-  float   voltage = 0.0f;
-  float   value   = 0.0f;
+  float voltage = 0.0f;
+  float value   = 0.0f;
 
   // Channel muxing requires single-shot conversions: set the input mux,
-  // then trigger one conversion (the ADS1118 auto-powers-down after it).
-  uint8_t adc_ok = (ads1118_set_channel(&gs_handle, SENSOR_CHANNEL[idx]) == 0) &&
-                   (ads1118_single_read(&gs_handle, &raw, &voltage) == 0);
+  // then take a burst and keep the median (the ADS1118 auto-powers-down
+  // after each conversion).
+  uint8_t adc_ok = ReadChannelMedian(SENSOR_CHANNEL[idx], &voltage);
 
   int convert_ok = 1;
   if (adc_ok) {
@@ -263,9 +325,30 @@ static void PollEngineSensors(void)
   }
 
   if (adc_ok && convert_ok == 0) {
+    // Slew-rate limit the temperature channels once a baseline exists; the
+    // first valid reading after boot or a sensor fault seeds the filter
+    // directly (a node powered up next to a hot engine must not spend a
+    // minute ramping from ambient).
+    if ((idx == SENS_COOLANT_TEMP || idx == SENS_OIL_TEMP) && sens_valid[idx]) {
+      const float max_step = TEMP_SLEW_C_PER_S *
+                             (float)(SENS_COUNT * TEMP_POLL_PERIOD) / 1000.0f;
+      float delta = value - sens_value[idx];
+      if      (delta >  max_step) { value = sens_value[idx] + max_step; }
+      else if (delta < -max_step) { value = sens_value[idx] - max_step; }
+    }
+
     sens_value[idx]       = value;
     sens_valid[idx]       = true;
     sens_error_count[idx] = 0;
+
+    // Qualify the overtemp alarm on the filtered coolant value
+    if (idx == SENS_COOLANT_TEMP) {
+      if (value >= NTC_ALARM_TEMP_C) {
+        if (overtemp_polls < 255u) { overtemp_polls++; }
+      } else {
+        overtemp_polls = 0u;
+      }
+    }
 
 #if !POWER_SAVE_QUIET_DEBUG
     static const char *names[SENS_COUNT] = { "Coolant", "OilPress", "OilTemp" };
@@ -285,6 +368,7 @@ static void PollEngineSensors(void)
 #endif
       sens_valid[idx]       = false;
       sens_error_count[idx] = 0;
+      if (idx == SENS_COOLANT_TEMP) { overtemp_polls = 0u; }
     }
   }
 
@@ -312,8 +396,10 @@ static void NMEA2000_SendEngineDynamic(tNMEA2000_STM32 *N2k)
   // them as not-available rather than zero, and any channel whose sender
   // faults falls back to NA individually. EngineInstance = 0.
   tN2kEngineDiscreteStatus1 Status1(0);
+  // Qualified in PollEngineSensors(): requires OVERTEMP_QUALIFY_POLLS
+  // consecutive filtered coolant readings at/above the alarm threshold.
   Status1.Bits.OverTemperature = sens_valid[SENS_COOLANT_TEMP] &&
-                                 (sens_value[SENS_COOLANT_TEMP] >= NTC_ALARM_TEMP_C);
+                                 (overtemp_polls >= OVERTEMP_QUALIFY_POLLS);
 #if OIL_PRESS_ALARM_ENABLE
   Status1.Bits.LowOilPressure  = sens_valid[SENS_OIL_PRESS] &&
                                  (sens_value[SENS_OIL_PRESS] < OIL_PRESS_ALARM_PA);
