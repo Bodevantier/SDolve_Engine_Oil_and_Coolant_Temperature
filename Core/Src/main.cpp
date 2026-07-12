@@ -2,10 +2,12 @@
 /**
   ******************************************************************************
   * @file           : main.cpp
-  * @brief          : SDolve Engine Coolant Temperature Sensor to NMEA 2000 Gateway
+  * @brief          : SDolve Engine Oil and Coolant Sensor to NMEA 2000 Gateway
   *
   * Hardware:
   *   ADS1118 AIN0 <- divider (R34 10k + KUS KE00106 water sender, M18x1.5, to GND)
+  *   ADS1118 AIN1 <- divider (10k + KUS oil pressure sender, to GND)
+  *   ADS1118 AIN2 <- divider (10k + KUS oil temperature sender, to GND)
   *   CS_ADC       -> PB0
   *   SPI1 SCK/MISO/MOSI -> PA5/PA6/PA7
   *   CAN          -> PA11 (RX), PA12 (TX)
@@ -27,6 +29,7 @@ extern "C" {
   #include "driver_ads1118.h"
   #include "driver_ads1118_interface.h"
   #include "ntc_temperature.h"
+  #include "oil_senders.h"
   #include "n2k_storage.h"
 }
 
@@ -49,8 +52,16 @@ extern "C" {
 /* USER CODE BEGIN PD */
 #define TEMP_UPDATE_PERIOD    500   // ms – PGN 127489 standard update period
 #define TEMP_OFFSET           100   // ms – offset avoids send failures during address claim
-#define TEMP_POLL_PERIOD      500   // ms – how often to read the ADC
+#define TEMP_POLL_PERIOD      500   // ms – how often to read the ADC (one channel per poll)
 #define LED2_FLASH_MS          50   // ms – brief TX indicator flash
+
+// Optional: raise the PGN 127489 LowOilPressure status bit when oil pressure
+// drops below the threshold. Disabled by default because a stopped engine
+// legitimately reads 0 bar, which would keep the alarm asserted at rest —
+// this node has no RPM input to gate it with. Enable only if your display
+// handles that acceptably.
+#define OIL_PRESS_ALARM_ENABLE  0
+#define OIL_PRESS_ALARM_PA      50000.0f  // 0.5 bar
 
 // ---------------------------------------------------------------------------
 // Power saving: disable the two debug LEDs (status + TX-flash). When set,
@@ -72,12 +83,12 @@ extern "C" {
 // loop to spin freely.
 #define POWER_SAVE_USE_WFI      1
 
-// Power saving: run the ADS1118 in single-shot mode. After each conversion
-// the chip enters power-down (~quiescent < 1 µA) until the next request,
-// instead of continuously sampling (~150 µA analog front-end). At 8 SPS
-// each conversion is ~125 ms, well under the 500 ms poll period. Set to 0
-// to fall back to free-running continuous mode for diagnostics.
-#define POWER_SAVE_ADS1118_SINGLE 1
+// The ADS1118 runs in single-shot mode: after each conversion the chip
+// enters power-down (~quiescent < 1 µA) until the next request, instead of
+// continuously sampling (~150 µA analog front-end). At 8 SPS each
+// conversion is ~125 ms, well under the 500 ms poll period. Single-shot is
+// also required (not just a power saving) now that the input mux rotates
+// between coolant/oil-pressure/oil-temperature channels each poll.
 
 // Power saving: gate the SPI digital isolator (EN_SPI / PA3) so it is only
 // powered while we're actually talking to the ADS1118. Typical SPI isolators
@@ -97,11 +108,29 @@ extern "C" {
 /* USER CODE BEGIN PV */
 static ads1118_handle_t gs_handle;
 
-// Temperature data
-static float temp_celsius       = 0.0f;
-static bool  temp_data_valid    = false;
+// Engine sensor channels. One channel is read per poll tick (round-robin)
+// so the blocking single-shot conversion (~125 ms @ 8 SPS) never stalls
+// N2k.ParseMessages() longer than the original single-channel design did.
+// Each channel therefore refreshes every SENS_COUNT * TEMP_POLL_PERIOD ms.
+typedef enum {
+  SENS_COOLANT_TEMP = 0,   // AIN0 – KUS KE00106 water sender
+  SENS_OIL_PRESS,          // AIN1 – KUS oil pressure sender
+  SENS_OIL_TEMP,           // AIN2 – KUS oil temperature sender
+  SENS_COUNT
+} sensor_idx_t;
+
+static const ads1118_channel_t SENSOR_CHANNEL[SENS_COUNT] = {
+  ADS1118_CHANNEL_AIN0_GND,
+  ADS1118_CHANNEL_AIN1_GND,
+  ADS1118_CHANNEL_AIN2_GND,
+};
+
+// Converted values: °C for the temperatures, Pascal for oil pressure
+static float    sens_value[SENS_COUNT] = { 0.0f, 0.0f, 0.0f };
+static bool     sens_valid[SENS_COUNT] = { false, false, false };
+static uint8_t  sens_error_count[SENS_COUNT] = { 0, 0, 0 };
+static uint8_t  sens_next       = 0;
 static uint32_t last_temp_poll  = 0;
-static uint32_t temp_error_count = 0;
 
 // LED state
 static bool     n2k_is_open   = false;
@@ -120,8 +149,8 @@ void SystemClock_Config(void);
 static int  ADS1118_Setup(void);
 static void NMEA2000_Init(tNMEA2000_STM32 *N2k);
 void        OnN2kOpen(void);
-static void PollTemperatureSensor(void);
-static void NMEA2000_SendTemperature(tNMEA2000_STM32 *N2k);
+static void PollEngineSensors(void);
+static void NMEA2000_SendEngineDynamic(tNMEA2000_STM32 *N2k);
 static void LED_Update(void);
 static void LED2_Flash(void);
 /* USER CODE END PFP */
@@ -180,8 +209,9 @@ static int ADS1118_Setup(void)
 
   if (ads1118_init(&gs_handle) != 0)                                             { return 1; }
   if (ads1118_set_channel(&gs_handle, ADS1118_CHANNEL_AIN0_GND) != 0)           { return 1; }
-  // The KUS sender's resistance (17-360 ohm) is tiny next to the 10k series
-  // resistor, so the AIN0 signal only spans a few tens of millivolts. The
+  // All three KUS senders' resistances (oil pressure 10-184 ohm, temperature
+  // senders 17-360 ohm) are tiny next to their 10k series resistors, so the
+  // AIN signals only span a few tens of millivolts. The
   // +-0.512V PGA range puts that swing across far more ADC codes than the
   // board's original +-4.096V setting (sized for a high-resistance 10k NTC),
   // while still leaving headroom up to ~1.8k ohm (cold engine, well below
@@ -190,21 +220,21 @@ static int ADS1118_Setup(void)
   if (ads1118_set_rate(&gs_handle, ADS1118_RATE_8SPS) != 0)                     { return 1; }
   if (ads1118_set_mode(&gs_handle, ADS1118_MODE_ADC) != 0)                      { return 1; }
   if (ads1118_set_dout_pull_up(&gs_handle, ADS1118_BOOL_FALSE) != 0)            { return 1; }
-#if POWER_SAVE_ADS1118_SINGLE
-  // Don't kick off continuous conversions; ads1118_single_read() will
-  // trigger one conversion at a time and the chip auto-powers-down between.
-#else
-  if (ads1118_start_continuous_read(&gs_handle) != 0)                           { return 1; }
-#endif
+  // Don't kick off continuous conversions; ads1118_single_read() triggers
+  // one conversion at a time (on whichever channel the poll selected) and
+  // the chip auto-powers-down between.
   return 0;
 }
 
-// ====== Poll NTC temperature sensor (non-blocking) ======
-static void PollTemperatureSensor(void)
+// ====== Poll engine sensors, one channel per tick (round-robin) ======
+static void PollEngineSensors(void)
 {
   uint32_t now = HAL_GetTick();
   if ((now - last_temp_poll) < TEMP_POLL_PERIOD) { return; }
   last_temp_poll = now;
+
+  sensor_idx_t idx = (sensor_idx_t)sens_next;
+  sens_next = (uint8_t)((sens_next + 1u) % SENS_COUNT);
 
 #if POWER_SAVE_GATE_SPI_ISOLATOR
   // Power up the SPI isolator and let it settle (datasheet typical < 100 µs
@@ -215,36 +245,46 @@ static void PollTemperatureSensor(void)
 
   int16_t raw     = 0;
   float   voltage = 0.0f;
-  float   t_c     = 0.0f;
+  float   value   = 0.0f;
 
-#if POWER_SAVE_ADS1118_SINGLE
-  uint8_t adc_ok = (ads1118_single_read(&gs_handle, &raw, &voltage) == 0);
-#else
-  uint8_t adc_ok = (ads1118_continuous_read(&gs_handle, &raw, &voltage) == 0);
-#endif
+  // Channel muxing requires single-shot conversions: set the input mux,
+  // then trigger one conversion (the ADS1118 auto-powers-down after it).
+  uint8_t adc_ok = (ads1118_set_channel(&gs_handle, SENSOR_CHANNEL[idx]) == 0) &&
+                   (ads1118_single_read(&gs_handle, &raw, &voltage) == 0);
 
+  int convert_ok = 1;
   if (adc_ok) {
-    if (NTC_VoltageToTemperature(voltage, &t_c) == 0) {
-      temp_celsius    = t_c;
-      temp_data_valid = true;
-      temp_error_count = 0;
+    switch (idx) {
+      case SENS_COOLANT_TEMP: convert_ok = NTC_VoltageToTemperature(voltage, &value);   break;
+      case SENS_OIL_PRESS:    convert_ok = OilSender_VoltageToPressure(voltage, &value); break;
+      case SENS_OIL_TEMP:     convert_ok = OilSender_VoltageToTemperature(voltage, &value); break;
+      default: break;
+    }
+  }
+
+  if (adc_ok && convert_ok == 0) {
+    sens_value[idx]       = value;
+    sens_valid[idx]       = true;
+    sens_error_count[idx] = 0;
 
 #if !POWER_SAVE_QUIET_DEBUG
-      static char dbg[48];
-      int ti = (int)(t_c * 10);
-      snprintf(dbg, sizeof(dbg), "Temp: %d.%d C\r\n", ti / 10, (ti < 0 ? -ti : ti) % 10);
-      HAL_UART_Transmit(&huart1, (uint8_t *)dbg, (uint16_t)strlen(dbg), 100);
+    static const char *names[SENS_COUNT] = { "Coolant", "OilPress", "OilTemp" };
+    static char dbg[48];
+    int vi = (int)(value * 10);
+    snprintf(dbg, sizeof(dbg), "%s: %d.%d\r\n", names[idx], vi / 10, (vi < 0 ? -vi : vi) % 10);
+    HAL_UART_Transmit(&huart1, (uint8_t *)dbg, (uint16_t)strlen(dbg), 100);
 #endif
-    }
   } else {
-    temp_error_count++;
-    if (temp_error_count >= 5) {
+    sens_error_count[idx]++;
+    // Round-robin means 5 consecutive failures of one channel take
+    // 5 * SENS_COUNT poll ticks (~7.5 s) before it is marked invalid.
+    if (sens_error_count[idx] >= 5) {
 #if !POWER_SAVE_QUIET_DEBUG
-      static const char err[] = "Temp: ADC ERROR\r\n";
+      static const char err[] = "Sensor: ADC/wiring ERROR\r\n";
       HAL_UART_Transmit(&huart1, (uint8_t *)err, sizeof(err) - 1u, 100);
 #endif
-      temp_data_valid  = false;
-      temp_error_count = 0;
+      sens_valid[idx]       = false;
+      sens_error_count[idx] = 0;
     }
   }
 
@@ -254,21 +294,37 @@ static void PollTemperatureSensor(void)
 #endif
 }
 
-// ====== Send engine coolant temperature PGN 127489 ======
-static void NMEA2000_SendTemperature(tNMEA2000_STM32 *N2k)
+// ====== Send engine parameters PGN 127489 (oil press/temp + coolant) ======
+static void NMEA2000_SendEngineDynamic(tNMEA2000_STM32 *N2k)
 {
   if (!TempScheduler.IsTime()) { return; }
   TempScheduler.UpdateNextTime();
 
-  if (!temp_data_valid) { return; }
+  // Nothing measured yet (e.g. right after boot) – stay silent rather than
+  // broadcasting an all-NA frame.
+  if (!sens_valid[SENS_COOLANT_TEMP] &&
+      !sens_valid[SENS_OIL_PRESS]   &&
+      !sens_valid[SENS_OIL_TEMP]) { return; }
 
   tN2kMsg N2kMsg;
   // PGN 127489 – Engine Parameters Dynamic
-  // Only coolant temperature is known on this node; all other fields are
-  // left as N2kDoubleNA/N2kInt8NA so plotters show them as not-available
-  // rather than zero. EngineInstance = 0 (single-engine install).
+  // Unmeasured fields are left as N2kDoubleNA/N2kInt8NA so plotters show
+  // them as not-available rather than zero, and any channel whose sender
+  // faults falls back to NA individually. EngineInstance = 0.
   tN2kEngineDiscreteStatus1 Status1(0);
-  Status1.Bits.OverTemperature = (temp_celsius >= NTC_ALARM_TEMP_C);
+  Status1.Bits.OverTemperature = sens_valid[SENS_COOLANT_TEMP] &&
+                                 (sens_value[SENS_COOLANT_TEMP] >= NTC_ALARM_TEMP_C);
+#if OIL_PRESS_ALARM_ENABLE
+  Status1.Bits.LowOilPressure  = sens_valid[SENS_OIL_PRESS] &&
+                                 (sens_value[SENS_OIL_PRESS] < OIL_PRESS_ALARM_PA);
+#endif
+
+  double oil_press_pa = sens_valid[SENS_OIL_PRESS]
+                          ? (double)sens_value[SENS_OIL_PRESS] : N2kDoubleNA;
+  double oil_temp_k   = sens_valid[SENS_OIL_TEMP]
+                          ? CToKelvin((double)sens_value[SENS_OIL_TEMP]) : N2kDoubleNA;
+  double coolant_k    = sens_valid[SENS_COOLANT_TEMP]
+                          ? CToKelvin((double)sens_value[SENS_COOLANT_TEMP]) : N2kDoubleNA;
 
   // Trailing Status1/Status2 args are passed explicitly (instead of relying
   // on their defaults) to disambiguate between the library's two
@@ -276,9 +332,9 @@ static void NMEA2000_SendTemperature(tNMEA2000_STM32 *N2k)
   // individual bool flags).
   SetN2kEngineDynamicParam(N2kMsg,
                            0,                                // EngineInstance
-                           N2kDoubleNA,                       // EngineOilPress
-                           N2kDoubleNA,                       // EngineOilTemp
-                           CToKelvin((double)temp_celsius),   // EngineCoolantTemp
+                           oil_press_pa,                      // EngineOilPress [Pa]
+                           oil_temp_k,                        // EngineOilTemp [K]
+                           coolant_k,                         // EngineCoolantTemp [K]
                            N2kDoubleNA,                       // AlternatorVoltage
                            N2kDoubleNA,                       // FuelRate
                            N2kDoubleNA,                       // EngineHours
@@ -337,7 +393,10 @@ int main(void)
 #endif
   HAL_Delay(200);
 
-  HAL_UART_Transmit(&huart1, (uint8_t *)"=== SDolve Engine Coolant Temperature to N2K ===\r\n", 50, 100);
+  {
+    static const char banner[] = "=== SDolve Engine Oil/Coolant to N2K ===\r\n";
+    HAL_UART_Transmit(&huart1, (uint8_t *)banner, sizeof(banner) - 1u, 100);
+  }
 
   if (ADS1118_Setup() != 0) {
     HAL_UART_Transmit(&huart1, (uint8_t *)"ADS1118 init FAILED\r\n", 21, 100);
@@ -386,8 +445,8 @@ int main(void)
     N2k.ParseMessages();
 
     LED_Update();
-    PollTemperatureSensor();
-    NMEA2000_SendTemperature(&N2k);
+    PollEngineSensors();
+    NMEA2000_SendEngineDynamic(&N2k);
 
     uint32_t now_tick = HAL_GetTick();
 
@@ -511,7 +570,7 @@ static void NMEA2000_Init(tNMEA2000_STM32 *N2k)
 
   N2k->SetProductInformation(serial_code,
                              101,                          // Product code
-                             "SDolve Engine Coolant Temperature", // Model ID
+                             "SDolve Engine Oil and Coolant",     // Model ID
                              "1.0.0.0 (2026-04-23)",      // Software version
                              "1.0.0.0 (2026-04-23)",      // Model version
                              1);                           // Load equivalency: 1 × 50 mA
@@ -523,7 +582,7 @@ static void NMEA2000_Init(tNMEA2000_STM32 *N2k)
 
   // PGN 126998 Configuration Information
   N2k->SetConfigurationInformation("SDolve Marine",
-                                   "SDolve Engine Coolant Temperature sensor",
+                                   "SDolve Engine Oil pressure/temp + Coolant temp sensor",
                                    "SPI ADS1118 to NMEA 2000 bridge");
 
   // Restore negotiated source address from flash; derive a stable preferred
